@@ -4,36 +4,42 @@ This library is part of [Sonador 3D](https://code.oak-tree.tech/oak-tree/medical
 Please refer to the [Sonador 3D repository](https://code.oak-tree.tech/oak-tree/medical-imaging/sonador3d) for additional information and installation instructions.
 
 
-## Display volumes
-`sonador3d_imaging.helpers` can create "display" copies of an imaging volume: the volume resampled to a coarser grid so that viewers and other downstream tools can load the series faster than the acquisition. A size-based grid is a cube of equal voxel counts (anisotropic spacing) covering exactly the extent of the source; a spacing-based grid (isotropic or not) covers the extent rounded up to whole voxels. `dcm_encode_display_volume` encodes the copy as a derived DICOM series of the same SOP class, study and frame of reference as the source (new `SeriesInstanceUID`, per-slice `ImagePositionPatient`, `ImageOrientationPatient`, `PixelSpacing`, `SliceThickness`, `ImageType` `DERIVED\SECONDARY\AXIAL\RESAMPLED`, `DerivationDescription` recording both extents, `SourceImageSequence` and `ReferencedSeriesSequence` for provenance), uploads it to the imaging server of the series and returns a header cache (`hcache`) of the study and series created.
+## Resampled volumes
+A scan is often larger than a viewer or a planning tool needs: a CT of more than a thousand slices takes a long time to download and to render in 3D. `sonador3d_imaging` can write a copy of an imaging volume resampled to another grid as a new series of the same study, so that a tool can load the coarser copy first and fetch the acquisition only when it needs it.
 
-The copy keeps the intensity units of the source (HU for a CT); the samples are filtered and interpolated, so individual values differ from the acquisition. The stored representation always covers the intensity range of the copy (`display_pixel_representation`), trying in order:
+The copy is a derived DICOM series: it keeps the patient, study and frame of reference of its source, records how it was made and references the source series and instances, so that a reader can always tell it from the acquisition and find the original.
 
-1. the `RescaleIntercept`/`RescaleSlope` of the source (negative slopes included) with `BitsStored`/`PixelRepresentation` widened as needed: a 12 bit source whose resampled values need 13 bits is stored as 13 bit;
-2. signed 16 bit intensities with rescale 0/1 (also when `preserve_rescale=False`);
-3. a derived rescale (`RescaleIntercept` at the minimum, `RescaleSlope` covering the range), which quantizes and is logged as a warning.
-
-Values are never saturated. `rescale_overflow="adapt"` (default) falls through the steps; `rescale_overflow="raise"` raises a `ValueError` at the first step whose stored values overflow, that is as soon as the rescale of the source cannot be kept (before the signed 0/1 step is considered), before anything is uploaded. `BitsAllocated` follows `BitsStored`: 8 bit samples when at most 8 bits are stored, 16 bit otherwise; CT Image Storage requires `BitsAllocated` 16 and `BitsStored` 12 to 16, so a narrower representation is widened to 12 bits for it; a representation of fewer than 8 bits is widened to 8, since GDCM decodes an 8 bit container only when `BitsStored` equals `BitsAllocated` (`stored_pixel_container`).
+The application decides which copies exist. It chooses the grid of each copy (a voxel count, a voxel size, or a grid of its own), its series number and its series description; the library has no default for any of them.
 
 ```python
 from sonador3d_imaging.volume import SonadorImagingVolume
-from sonador3d_imaging.helpers import dcm_encode_display_volume, dcm_encode_display_volumes
+from sonador3d_imaging.tasks import dcm_encode_resampled_volume, dcm_encode_resampled_volumes
 
-ivolume = SonadorImagingVolume(sx)                   # sx: the source ImagingSeries (e.g. the primary CT)
+ivolume = SonadorImagingVolume(sx)                   # sx: the source ImagingSeries
 
-# Either one series at a time ...
-hcache = dcm_encode_display_volume(ivolume, size=512)              # 512 x 512 x 512 voxels, SeriesNumber 1512
-hcache = dcm_encode_display_volume(ivolume, spacing=2.0, hcache=hcache)  # isotropic 2 mm grid
+# One series: a grid of 256 voxels per axis covering the extent of the source
+hcache = dcm_encode_resampled_volume(ivolume, size=256, series_number=901, series_description='Half resolution')
 
-# ... or one series per size in a single call (do not combine with the calls above for the same sizes:
-# every call creates a new series)
-hcache = dcm_encode_display_volumes(ivolume, sizes=(512, 256, 171))
+# Several series in one call: an isotropic 2 mm grid and a 128 voxel grid
+hcache = dcm_encode_resampled_volumes(ivolume, [
+	dict(spacing=2.0, series_number=902, series_description='2 mm isotropic'),
+	dict(size=128, series_number=903, series_description='Quarter resolution'),
+])
 ```
 
-`resample_display_image(img, size=..., spacing=...)` returns the resampled `SimpleITK.Image` without encoding it; `display_image_grid` computes the grid alone. The encoder accepts `dry_run=True` (encode without uploading), `series_headers`/`instance_headers` overrides, `copy_private_creators` (private blocks copied from the source, identified by their private creator string) and a `presave_callback(k, dcmfile, display)`.
+The task uploads the series to the imaging server of the source and returns a header cache (`hcache`) describing the study and the series created; `dry_run=True` encodes without uploading. The pieces are available on their own in `sonador3d_imaging.helpers`: `image_resample_grid` computes a grid, `resample_image` returns the resampled `SimpleITK.Image`, and `resampled_volume_series` prepares the DICOM datasets of a series without uploading them (`ResampledVolumeSeries.slices`).
+
+What the copy records:
+
+* **Geometry.** A size-based grid covers exactly the extent of the source with anisotropic voxels; a spacing-based grid covers the extent rounded up to whole voxels. Each slice carries its `ImagePositionPatient`, `ImageOrientationPatient`, `PixelSpacing` and `SliceThickness`.
+* **Provenance.** `ImageType` is `DERIVED\SECONDARY`, the third value of the source (`AXIAL` for a CT) and `RESAMPLED`; `DerivationDescription` states both grids and the interpolation; `ReferencedSeriesSequence` and `SourceImageSequence` name the source. Pass `image_type` to state another Image Type.
+* **Intensities.** The copy keeps the units of the source (HU for a CT). The samples are filtered and interpolated, so individual values differ from the acquisition. The stored representation always covers the intensity range of the copy and is never saturated: the rescale of the source is kept and widened when possible, replaced otherwise (`rescale_overflow="raise"` refuses instead).
+* **Headers.** Patient, study, clinical trial and acquisition headers are copied from the source; `series_headers` and `instance_headers` add or replace attributes, and `copy_private_creators` copies the private blocks of the named private creators.
+
+The stored pixel representation and the compression are those of the Sonador IO client (`sonador.imaging.helpers.pixeldata`).
 
 ### Compression
-`dcm_compression` selects the transfer syntax of the pixel data: a pydicom UID or one of the aliases below (`display_compression_transfer_syntax`). RLE Lossless is the default. The encoder installed for the syntax is used (`display_compression_backends`: pydicom encoding plugins first, then [imagecodecs](https://pypi.org/project/imagecodecs/)); `dcm_encoding_plugin` forces one (`"gdcm"`, `"pydicom"`, `"pyjpegls"`, `"pylibjpeg"` or `"imagecodecs"`). `supported_display_compressions()` lists the encoders installed for each syntax; it does not know the stored representation, whose restrictions are listed in the table (the imagecodecs JPEG-LS and lossless JPEG encoders take unsigned samples only, so they reject the signed output of `preserve_rescale=False` or of a source without a rescale). Lossy codecs take their parameters from `dcm_compression_options` (`jls_error`, `j2k_psnr` or `j2k_cr`, `jpeg_quality`; numbers or, for the JPEG 2000 quality layers, lists) and record `LossyImageCompression` `01` with the method and per-slice ratio; a source that was lossy compressed before stays `01` and keeps its history. The sample precision of every codestream equals `BitsStored`.
+`dcm_compression` selects the transfer syntax of the pixel data: a pydicom UID or one of the aliases below (`dcm_compression_transfer_syntax`). RLE Lossless is the default. The encoder installed for the syntax is used (`dcm_compression_backends`: pydicom encoding plugins first, then [imagecodecs](https://pypi.org/project/imagecodecs/)); `dcm_encoding_plugin` forces one (`"gdcm"`, `"pydicom"`, `"pyjpegls"`, `"pylibjpeg"` or `"imagecodecs"`). `dcm_supported_compressions()` lists the encoders installed for each syntax; it does not know the stored representation, whose restrictions are listed in the table (the imagecodecs JPEG-LS and lossless JPEG encoders take unsigned samples only, so they reject the signed output of `preserve_rescale=False` or of a source without a rescale). Lossy codecs take their parameters from `dcm_compression_options` (`jls_error`, `j2k_psnr` or `j2k_cr`, `jpeg_quality`; numbers or, for the JPEG 2000 quality layers, lists) and record `LossyImageCompression` `01` with the method and per-slice ratio; a source that was lossy compressed before stays `01` and keeps its history. The sample precision of every codestream equals `BitsStored`.
 
 | `dcm_compression` | Transfer syntax | Lossless | Encoder | Stored values | Cornerstone3D | SimpleITK (GDCM) |
 |---|---|---|---|---|---|---|
